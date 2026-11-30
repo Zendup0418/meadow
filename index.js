@@ -14,6 +14,8 @@ import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, live
 
 const KEY = 'rewrite_writer';
 const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
+const GENERATION_IDLE_TIMEOUT = 180_000;
+const STOP_SETTLE_TIMEOUT = 5_000;
 const DEFAULT_FEEDBACK_NAME = '默认修改意见';
 const DEFAULT_FEEDBACK = `上一轮正文我不太满意，请重新认真写一遍。
 我不是让你简单润色、扩写或者替换措辞，而是希望你真正发现上一稿中不自然、不合理、无趣、做作、刻板或者缺乏人物魅力的地方。
@@ -238,6 +240,11 @@ let running;
 let scheduler;
 let sequence = 0;
 let mvuReadyAt = 0;
+let generationTimer;
+let generationActivity;
+let generationStoppingAt;
+let streamAtGenerationStart;
+let abandonedStream;
 let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
@@ -304,10 +311,16 @@ function composerBusy() {
     return Boolean(document.getElementById('send_textarea')?.value.trim()) || hasPendingFileAttachment();
 }
 
+function activeStream(ctx = getContext()) {
+    const stream = ctx.streamingProcessor;
+    // Some Tavern versions keep the failed processor after unlocking the composer.
+    return stream && !stream.isStopped && stream !== abandonedStream ? stream : null;
+}
+
 function rewriteBlocker(ctx = getContext()) {
     if (core.isChatSaving) return '正在保存聊天';
-    const stream = ctx.streamingProcessor;
-    if (stream?.isFinished || stream?.isFinalizing || stream?.isStopped) return '正在完成回复收尾';
+    const stream = activeStream(ctx);
+    if (stream?.isFinished || stream?.isFinalizing) return '正在完成回复收尾';
     if (core.is_send_press || stream) return '正在生成回复';
     if (core.swipeState === SWIPE_STATE.SWIPING) return '正在切换回复版本';
     if (core.swipeState === SWIPE_STATE.EDITING
@@ -323,6 +336,38 @@ function isIdle(ctx = getContext()) {
 function setStatus(text) {
     status = text;
     ui?.refresh();
+}
+
+function watchGeneration() {
+    generationActivity = Date.now();
+    generationStoppingAt = 0;
+    streamAtGenerationStart = getContext().streamingProcessor;
+    clearInterval(generationTimer);
+    generationTimer = setInterval(() => {
+        const ctx = getContext();
+        if (!isSingleChat(ctx)) {
+            clearInterval(generationTimer);
+            return;
+        }
+        const stream = activeStream(ctx);
+        const locked = core.is_send_press || document.body.dataset.generating;
+        if (!stream && !locked) {
+            clearInterval(generationTimer);
+            return;
+        }
+        const now = Date.now();
+        if (!generationStoppingAt && now - generationActivity >= GENERATION_IDLE_TIMEOUT) {
+            generationStoppingAt = now;
+            ctx.stopGeneration();
+            globalThis.toastr?.warning('生成长时间没有进展，已停止本次生成。');
+        } else if (generationStoppingAt && now - generationStoppingAt >= STOP_SETTLE_TIMEOUT) {
+            clearInterval(generationTimer);
+            // Stop aborts the request but does not itself reset Tavern's send state.
+            abandonedStream = stream;
+            if (locked) core.activateSendButtons();
+            ui?.refresh();
+        }
+    }, 1000);
 }
 
 function clearPending() {
@@ -598,6 +643,8 @@ ${quickText}`)
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+        const stream = getContext().streamingProcessor;
+        if (!job.stopRequested && stream !== streamAtGenerationStart && stream?.isStopped) throw new Error('重写连接已中断');
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') throw new Error('未收到可用的重写正文');
         if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
         await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
@@ -700,6 +747,7 @@ export function enable() {
         // An MVU extra-model request belongs to the active turn, not a new
         // user generation that should take over or invalidate the rewrite.
         if (mvuBusy()) { if (running?.inplace) clearInplacePrompts(running); return; }
+        if (type !== 'quiet' && isSingleChat(getContext())) watchGeneration();
         if (running) {
             if (running.inplace) {
                 if (type === 'quiet') { clearInplacePrompts(running); return; }
@@ -722,7 +770,18 @@ export function enable() {
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()) };
         ui?.refresh();
     });
+    subscribe(events.STREAM_TOKEN_RECEIVED, () => { generationActivity = Date.now(); });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
+        const currentStream = getContext().streamingProcessor;
+        const stream = currentStream !== streamAtGenerationStart ? currentStream : null;
+        if (stream?.isStopped) {
+            if (!running && cycle?.eligible) {
+                clearPending(); cycle = null;
+                setStatus('生成中断');
+            }
+            return;
+        }
+        if (type !== 'quiet') generationActivity = Date.now();
         if (running?.generating && !running.generationFinished && !running.stopRequested
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
@@ -732,8 +791,7 @@ export function enable() {
         markStaging(running); ui?.refresh();
         if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
         const ctx = getContext();
-        const stream = ctx.streamingProcessor;
-        if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
+        if (stream?.abortController?.signal.aborted) return;
         const message = ctx.chat.at(-1);
         const text = message?.mes;
         if (chatKey(ctx) !== cycle.key || Number(id) !== ctx.chat.length - 1 || !message
@@ -764,6 +822,7 @@ export function enable() {
         // Tavern Helper emits this shared event for its own requests, including
         // MVU extra analysis. Only a native chat stop should cancel the rewrite.
         if (typeof generationId === 'string' && generationId) return;
+        generationStoppingAt ||= Date.now();
         clearPending(); cycle = null;
         const job = running;
         if (job && !job.cancelled) {
@@ -815,6 +874,7 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    clearInterval(generationTimer);
     clearPending(); cycle = null;
     scheduler?.dispose(); scheduler = null;
     disposeBackgroundDelays();
